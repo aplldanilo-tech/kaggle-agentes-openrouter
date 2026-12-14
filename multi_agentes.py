@@ -1,25 +1,46 @@
-# Multi-Agentes OpenRouter — Arquiteto -> Programador (executa em /kaggle/working) -> Revisor
+# Multi-Agentes OpenRouter - Arquiteto -> Programador (executa em /kaggle/working) -> Revisor
+# CORRIGIDO: normaliza a chave do secret (remove aspas/espacos colados, causa comum do 401),
+# diagnostico claro de erro HTTP da OpenRouter e GOAL de teste ja preenchido.
 import os, re, sys, subprocess
 from pathlib import Path
 import requests
 
-GOAL = "Descreva aqui o objetivo, ex.: gere um CSV com os primeiros 20 numeros primos e a soma deles"
+GOAL = "Crie um script Python que soma os numeros de 1 a 100, imprime o resultado (5050 esperado) e uma explicacao breve do laco, e salva o resultado em resultado.txt"
 MODEL = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
-WORKDIR = Path("/kaggle/working/agentes")
+BASE = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path(".")
+WORKDIR = BASE / "agentes"
 WORKDIR.mkdir(parents=True, exist_ok=True)
 
+def _clean_key(key):
+    if not key:
+        return None
+    k = str(key).strip().strip('"').strip("'").strip()
+    if k.lower().startswith("bearer "):
+        k = k[7:].strip()
+    return k or None
+
 def get_api_key():
-    key = os.environ.get("OPENROUTER_API_KEY")
+    key = _clean_key(os.environ.get("OPENROUTER_API_KEY"))
     if key:
         return key
     try:
         from kaggle_secrets import UserSecretsClient
-        return UserSecretsClient().get_secret("OPENROUTER_API_KEY")
+        return _clean_key(UserSecretsClient().get_secret("OPENROUTER_API_KEY"))
     except Exception:
         return None
 
 API_KEY = get_api_key()
-print("Chave OpenRouter:", "OK" if API_KEY else "NAO definida (adicione o secret OPENROUTER_API_KEY)")
+if API_KEY:
+    print(f"Chave OpenRouter: OK (len={len(API_KEY)}, prefixo={API_KEY[:9]}...)")
+else:
+    print("Chave OpenRouter: NAO definida (adicione o secret OPENROUTER_API_KEY)")
+
+HINTS = {
+    401: "chave ausente ou invalida - confira o secret OPENROUTER_API_KEY (sem aspas/espacos extras)",
+    403: "acesso negado - chave sem permissao para este modelo",
+    404: "modelo nao encontrado - confira OPENROUTER_MODEL",
+    429: "rate limit / saldo - aguarde e tente de novo",
+}
 
 def call_llm(system, user, temperature=0.2, max_tokens=2500):
     r = requests.post(
@@ -28,7 +49,15 @@ def call_llm(system, user, temperature=0.2, max_tokens=2500):
         json={"model": MODEL, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": temperature, "max_tokens": max_tokens},
         timeout=180,
     )
-    r.raise_for_status()
+    try:
+        r.raise_for_status()
+    except requests.HTTPError as e:
+        status = r.status_code
+        body = (r.text or "")[:800]
+        hint = HINTS.get(status, "erro inesperado da OpenRouter")
+        print(f"ERRO OpenRouter HTTP {status}: {hint}")
+        print("Resposta:", body)
+        raise RuntimeError(f"OpenRouter HTTP {status} ({hint}): {body[:300]}") from e
     return r.json()["choices"][0]["message"]["content"]
 
 def extract_code(text):
@@ -63,11 +92,12 @@ def run_pipeline(goal, tentativas=2):
     plano = arquiteto(goal)
     print(plano, "\n")
     erro = ""
+    codigo, stdout, stderr, rc = "", "", "", -1
     for i in range(1, tentativas + 1):
         print(f"=== 2. PROGRAMADOR (tentativa {i}) ===")
         codigo = programador(plano, erro)
         print(codigo, "\n")
-        print("=== EXECUTANDO em /kaggle/working/agentes ===")
+        print("=== EXECUTANDO ===")
         rc, stdout, stderr = executar(codigo)
         print("STDOUT:", stdout)
         if rc != 0:
@@ -82,7 +112,5 @@ def run_pipeline(goal, tentativas=2):
 
 if not API_KEY:
     print("Defina o secret OPENROUTER_API_KEY para rodar os agentes.")
-elif GOAL.startswith("Descreva aqui"):
-    print("Troque o GOAL pela tarefa que voce quer que os agentes executem.")
 else:
     resultado = run_pipeline(GOAL)
